@@ -47,7 +47,9 @@ jobs:
             url: location.href,
             htmlLen: document.body ? document.body.innerHTML.length : -1,
             textLen: document.body ? document.body.innerText.trim().length : -1,
-            text: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 160)
+            text: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 160),
+            scripts: document.querySelectorAll('script').length,
+            cookies: document.cookie ? document.cookie.slice(0, 80) : ''
           }));
           let ok = false;
           try {
@@ -60,15 +62,43 @@ jobs:
             log('launch');
             const ctx = await browser.newContext({ viewport: { width: 1366, height: 900 }, locale: 'ar-EG' });
             const page = await ctx.newPage();
-            await page.goto('https://me-portal.qureo.education/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
-            await page.waitForTimeout(4000);
+            page.on('requestfailed', (r) => log('reqfail', { u: r.url().slice(0, 120), e: ((r.failure() || {}).errorText || '').slice(0, 80) }));
+            page.on('response', (r) => { const s = r.status(); if (s >= 400) log('resp', { s, u: r.url().slice(0, 120) }); });
+            page.on('pageerror', (e) => log('pageerror', { e: String(e).slice(0, 220) }));
+            page.on('console', (m) => { const t = m.type(); if (t === 'error' || t === 'warning') log('console', { t, m: m.text().slice(0, 220) }); });
+            await page.goto('https://me-portal.qureo.education/login', { waitUntil: 'load', timeout: 60000 });
+            for (let i = 0; i < 12; i++) {
+              const n = await page.evaluate(() => (document.body ? document.body.innerText.trim().length : 0));
+              if (n > 0) break;
+              await page.waitForTimeout(1000);
+            }
             log('landing', await snap(page));
+            log('diag', await page.evaluate(async () => {
+              const out = { ua: navigator.userAgent.slice(0, 90), mods: [...document.querySelectorAll('link[rel=modulepreload]')].map((l) => l.href.split('/').pop()).slice(0, 8) };
+              const first = out.mods[1] || out.mods[0];
+              if (first) {
+                try { const r = await fetch('/assets/' + first); out.asset = { name: first, status: r.status, len: (await r.text()).length }; }
+                catch (e) { out.assetErr = String(e).slice(0, 120); }
+              }
+              out.bodyHtml = document.body ? document.body.innerHTML.replace(/\s+/g, ' ').slice(0, 240) : null;
+              return out;
+            }));
             let formOk = false;
             try {
-              await page.getByRole('button', { name: /Learning Login/i }).click({ timeout: 30000 });
-              await page.waitForSelector('#student_id', { timeout: 30000 });
+              await page.getByRole('button', { name: /Learning Login/i }).click({ timeout: 12000 });
+              await page.waitForSelector('#student_id', { timeout: 20000 });
               formOk = true;
-            } catch (e) { log('no-form', { err: String(e).slice(0, 160) }); }
+            } catch (e) {
+              log('no-form', { err: String(e).slice(0, 120) });
+              try {
+                await page.reload({ waitUntil: 'load', timeout: 45000 });
+                await page.waitForTimeout(8000);
+                log('after-reload', await snap(page));
+                await page.getByRole('button', { name: /Learning Login/i }).click({ timeout: 10000 });
+                await page.waitForSelector('#student_id', { timeout: 15000 });
+                formOk = true;
+              } catch (e2) { log('no-form-2', { err: String(e2).slice(0, 120) }); }
+            }
             log('form', { formOk });
             if (formOk) {
               await page.fill('#student_id', A);
@@ -86,7 +116,7 @@ jobs:
                 }
               }
               log('submit', { via: submitted });
-              await page.waitForTimeout(7000);
+              await page.waitForTimeout(8000);
               const u = page.url();
               ok = /me-tp\.qureo\.education/.test(u);
               log('login', { url: u.slice(0, 90), ok });
