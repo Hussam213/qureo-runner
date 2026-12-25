@@ -1,0 +1,109 @@
+name: qureo-runner
+on:
+  workflow_dispatch:
+    inputs:
+      account:
+        description: Qureo account number
+        required: true
+        default: '475177771'
+      job_id:
+        description: Worker job id (optional)
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      WORKER_URL: https://qureo-bot.ayoub-ai-1979231978.workers.dev
+      ACCOUNT: ${{ github.event.inputs.account }}
+      JOB_ID: ${{ github.event.inputs.job_id }}
+      RUN_KEY: ${{ secrets.RUN_KEY }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: deps
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm i playwright@1.49.0 --no-audit --no-fund >/dev/null
+          npx playwright install --with-deps chromium
+      - name: login-test
+        run: |
+          node - <<'JS'
+          const W = process.env.WORKER_URL, K = process.env.RUN_KEY, A = process.env.ACCOUNT, J = process.env.JOB_ID || '';
+          const t0 = Date.now();
+          const log = (k, o = {}) => console.log('MARK ' + JSON.stringify({ k, ms: Date.now() - t0, ...o }));
+          const post = async (p, b) => {
+            try {
+              const r = await fetch(W + p + '?key=' + encodeURIComponent(K), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
+              return r.status;
+            } catch (e) { return 'ERR ' + e; }
+          };
+          const snap = (page) => page.evaluate(() => ({
+            title: document.title,
+            url: location.href,
+            htmlLen: document.body ? document.body.innerHTML.length : -1,
+            textLen: document.body ? document.body.innerText.trim().length : -1,
+            text: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 160)
+          }));
+          let ok = false;
+          try {
+            const cr = await fetch(W + '/creds?key=' + encodeURIComponent(K) + '&account=' + A);
+            const c = cr.ok ? await cr.json() : null;
+            log('creds', { status: cr.status, hasPassword: !!(c && c.password) });
+            if (!c || !c.password) { console.log('VERDICT no-credential'); process.exit(1); }
+            const { chromium } = await import('playwright');
+            const browser = await chromium.launch({ headless: true });
+            log('launch');
+            const ctx = await browser.newContext({ viewport: { width: 1366, height: 900 }, locale: 'ar-EG' });
+            const page = await ctx.newPage();
+            await page.goto('https://me-portal.qureo.education/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
+            await page.waitForTimeout(4000);
+            log('landing', await snap(page));
+            let formOk = false;
+            try {
+              await page.getByRole('button', { name: /Learning Login/i }).click({ timeout: 30000 });
+              await page.waitForSelector('#student_id', { timeout: 30000 });
+              formOk = true;
+            } catch (e) { log('no-form', { err: String(e).slice(0, 160) }); }
+            log('form', { formOk });
+            if (formOk) {
+              await page.fill('#student_id', A);
+              await page.fill('#password', c.password);
+              let submitted = 'role';
+              try {
+                await page.getByRole('button', { name: /^\s*(Login|Sign in|تسجيل الدخول)\s*$/i }).first().click({ timeout: 8000 });
+              } catch (e) {
+                try {
+                  await page.locator('button[type=submit], input[type=submit]').first().click({ timeout: 8000 });
+                  submitted = 'submit';
+                } catch (e2) {
+                  await page.press('#password', 'Enter');
+                  submitted = 'enter';
+                }
+              }
+              log('submit', { via: submitted });
+              await page.waitForTimeout(7000);
+              const u = page.url();
+              ok = /me-tp\.qureo\.education/.test(u);
+              log('login', { url: u.slice(0, 90), ok });
+              if (ok) {
+                const st = await page.evaluate(() => {
+                  const g = (u) => { const x = new XMLHttpRequest(); x.open('GET', u, false); x.send(); return x.status === 200 ? x.responseText : null; };
+                  const rows = JSON.parse(g('/api/study/students/sections/5/chapters') || '[]');
+                  return { done: rows.filter((r) => r.completed_at).length, total: rows.length, dia: rows.reduce((a, r) => a + (r.diamond || 0), 0) };
+                });
+                log('state', st);
+                if (J) log('progress', { status: await post('/progress', { id: J, status: 'reading', chapters_done: st.done, diamonds: st.dia }) });
+              } else {
+                log('fail-page', await snap(page));
+              }
+            }
+            await browser.close();
+          } catch (e) { log('error', { err: String(e).slice(0, 300) }); }
+          console.log('VERDICT login=' + (ok ? 'YES' : 'NO'));
+          if (!ok) process.exit(2);
+          JS
